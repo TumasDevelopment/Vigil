@@ -15,7 +15,7 @@ Il codice è solo lo scheletro: niente host, niente account, niente dati. Il pri
 | Percorso | Cosa contiene |
 |---|---|
 | `app/`, `components/`, `lib/` | Il sito: pagine, API, interfaccia, query |
-| `worker/` | Ping, controlli, ricerca sulla rete, salute del server |
+| `worker/` | Ping, controlli, ricerca sulla rete, salute del server, avvisi, scadenze, report e backup |
 | `db/` | Le tabelle, in migrazioni numerate |
 | `scripts/` | `migrate.mjs`, `crea-utente.mjs`, `collega-pc.mjs` |
 | `deploy/setup.sh` | Installazione automatica |
@@ -190,6 +190,11 @@ Su un server senza IPv6 togli le due righe `listen [::]`. Le righe `proxy_set_he
 | `SERVER_SAMPLE_SECONDS` | 60 | Ogni quanti secondi si registra la salute del server |
 | `RETENTION_CYCLE_DAYS` | 14 | Ogni quanti giorni parte la pulizia |
 | `RETENTION_KEEP_DAYS` | 7 | Quanti giorni di dati tiene la pulizia |
+| `OUTAGE_KEEP_DAYS` | 400 | Quanti giorni si tengono le interruzioni: servono al report mensile e alla pagina di stato |
+| `AUDIT_RETENTION_DAYS` | 365 | Quanti giorni si tiene il registro delle attività |
+| `HEARTBEAT_URL` | Nessuno | Indirizzo da chiamare a ogni giro riuscito del worker, per esempio Healthchecks o Uptime Kuma in modalità push. Se le chiamate smettono, è quel servizio ad avvisarti |
+| `BACKUP_DIR` | `~/vigil-backup` | Cartella dei backup giornalieri |
+| `BACKUP_KEEP` | 14 | Quanti backup si tengono |
 | `SOURCE_URL` | Repository di Vigil | Indirizzo del link «Codice sorgente» nell'interfaccia |
 
 Dopo una modifica: `pm2 restart ecosystem.config.cjs --update-env`.
@@ -200,7 +205,7 @@ Tutto si configura dal sito, con un account amministratore. Sono nomi di voci de
 
 | Funzione | Dove | Da sapere |
 |---|---|---|
-| Aggiungere dispositivi | **Host**, poi **Nuovo host** o **Importa elenco** | Ogni host ha indirizzo, settore e tipo. I settori nascono quando li scrivi |
+| Aggiungere dispositivi | **Host**, poi **Nuovo host** o **Importa CSV** | Ogni host ha indirizzo, settore e tipo. I settori nascono quando li scrivi. Il CSV usa il punto e virgola, come Excel in italiano: il modo più semplice è partire da **Esporta CSV**. Prima di importare si vede cosa verrà creato e aggiornato |
 | Trovarli in automatico | **Ricerca rete** | Scrivi la sottorete con la maschera, per esempio `192.168.1.0/24`. Qualsiasi rete privata, dalla /8 alla /32, con il prefisso (`/24`) o con la maschera (`255.255.255.0`): una /16 richiede circa mezz'ora, una /8 alcuni giorni. Controlla le porte 22, 80, 443, 445, 554, 631, 3389 e 9100: un sistema anti-intrusione può segnalarlo |
 | Soglie di latenza e perdita | **Host**, poi **Soglie per tipo** | Oltre soglia il dispositivo diventa Instabile |
 | Controlli su porte, siti e certificati | **Servizi**, poi **Nuovo controllo** | Per un host che non risponde al ping: spegni il ping nell'host e aggiungi un controllo su una porta |
@@ -213,6 +218,18 @@ Tutto si configura dal sito, con un account amministratore. Sono nomi di voci de
 | Notifiche su Windows | **Il mio account**, poi **Collega un PC** | Mostra un comando da incollare in PowerShell, senza permessi di amministratore. Il PC deve fidarsi del certificato del sito |
 | Modalità chiosco | Pulsante **Modalità chiosco** in alto | Schermo intero. Senza chiosco la sessione si chiude dopo 1 ora di inattività |
 | Stato del server | **Server** e **Sistema** | Risorse, processi PM2, siti nginx, worker, database e pulizia |
+| Host critici | **Host**, campo **Critico** | Un host critico avvisa anche nelle ore di silenzio |
+| Ore di silenzio ed escalation | **Impostazioni**, pannello **Avvisi** | Il silenzio è spento finché non lo attivi (predefinito 22:00–07:00). L'escalation parte dopo 15 minuti senza presa in carico; 0 la spegne. Il livello di ogni utente si sceglie in **Utenti** |
+| Scadenze | **Scadenze** | Domini da tenere d'occhio, controllati via RDAP o WHOIS. Le date di fine garanzia si scrivono nella scheda dell'host, e l'avviso parte 30 giorni prima |
+| Inventario | **Inventario** | Produttore, modello, seriale, posizione e garanzia, compilati nella scheda dell'host. Si esporta in CSV |
+| Topologia | **Topologia** | Si disegna da sola dal campo **Collegato a** |
+| Report mensile | **Report** | Il PDF del mese appena chiuso si prepara da solo nei primi giorni del mese |
+| Pagina di stato | **Impostazioni**, pannello **Pagina di stato** | Spenta finché non la attivi. Mostra su `/stato`, senza accesso, solo gli host con un **nome pubblico**: niente indirizzi, settori o note |
+| Accesso a due fattori | **Il mio account** | Si inquadra il QR con un'app di autenticazione. I codici di recupero si vedono una volta sola. Un amministratore può azzerare la 2FA di un utente in **Utenti** |
+| Chiavi API | **Chiavi API** | Sola lettura o scrittura, con scadenza. La chiave si vede una volta sola. Vedi il README per gli indirizzi |
+| Registro delle attività | **Registro** | Accessi, modifiche e chiamate API in scrittura. Si esporta in CSV |
+| Backup | **Impostazioni**, pannello **Backup del database** | Ultima copia, elenco dei file e il pulsante **Esegui ora**. Vedi [Backup e ripristino](#backup-e-ripristino) |
+| Controllo dall'esterno | **Impostazioni**, pannello **Chi controlla Vigil** | `/api/salute` risponde senza accesso: 200 se database e worker funzionano, 503 altrimenti. Con `HEARTBEAT_URL` il worker chiama un servizio esterno a ogni giro riuscito |
 
 Un dispositivo offline da più di 2 minuti apre un avviso al centro della pagina per chi è collegato.
 
@@ -273,13 +290,14 @@ pm2 restart vigil
 
 ## Sicurezza
 
-Già attivi: password con hash, sessioni salvate come hash, cookie `httpOnly` e `secure`, limite ai tentativi di accesso, Content-Security-Policy con nonce, query parametrizzate, controllo dei permessi su ogni pagina e azione.
+Già attivi: password con hash, sessioni, chiavi API e codici di recupero salvati come hash, cookie `httpOnly` e `secure`, limite ai tentativi di accesso, accesso a due fattori facoltativo, Content-Security-Policy con nonce, query parametrizzate, controllo dei permessi su ogni pagina e azione, registro delle attività.
 
 Da fare sul server:
 
 - **Firewall:** solo 80, 443 e SSH.
 - **SSH:** accesso con chiave, `PasswordAuthentication no`, e `fail2ban`.
-- **Backup:** vedi sotto, l'installazione non ne programma nessuno.
+- **Due fattori:** attivali almeno sugli amministratori. Il segreto TOTP è salvato nel database in chiaro, quindi proteggi database e backup.
+- **Backup:** il worker ne fa uno al giorno, ma sullo stesso disco: copialo altrove, vedi sotto.
 - **`.env`:** deve restare con permessi 600 e fuori da qualsiasi repository.
 - **Nome dedicato:** i cookie non distinguono le porte. Se altri siti girano sullo stesso nome host, ricevono anche il cookie di Vigil: dalle un nome tutto suo.
 - **Chiave del certificato:** resta sul server, leggibile solo da root. Ai PC si distribuisce il certificato, mai la chiave.
@@ -294,13 +312,17 @@ Gli amministratori possono far controllare al server indirizzi interni: è la fu
 
 ## Backup e ripristino
 
-Backup:
+Il worker fa un backup al giorno con `pg_dump` in formato custom, lo verifica con `pg_restore` e tiene le ultime `BACKUP_KEEP` copie in `BACKUP_DIR` (predefiniti 14 e `~/vigil-backup`). Serve `pg_dump` della stessa versione del server PostgreSQL: con il pacchetto `postgresql` c'è già. Lo stato e il pulsante **Esegui ora** sono in **Impostazioni**.
+
+Le copie restano sullo stesso disco del database: un guasto le perde insieme a lui. Copiale regolarmente su un altro server o su un disco esterno, e salva anche `.env`.
+
+Backup a mano:
 
 ```bash
 pg_dump -h 127.0.0.1 -U vigil -Fc vigil > vigil-$(date +%F).dump
 ```
 
-La password è quella in `.env`. Per programmarlo senza prompt, salvala in `~/.pgpass` con permessi 600 e aggiungi il comando a `crontab -e`. Tieni una copia anche fuori dal server. Salva pure `.env`.
+La password è quella in `.env`.
 
 Ripristino, a processi fermi:
 
